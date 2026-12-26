@@ -1,0 +1,716 @@
+#!/usr/bin/python3
+"""Native GTK 4 + Libadwaita GUI for bt-sync."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+APP_ID = "io.github.hdung274520.BtSync"
+DEFAULT_CONFIG = Path("/etc/bt-sync.conf")
+AUDIO_UUID_PREFIXES = ("0000110b-", "00001108-", "0000111e-", "0000110d-")
+DEVICE_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$")
+CLASS_LINE_RE = re.compile(r"Class:\s*(0x[0-9A-Fa-f]+)")
+ICON_LINE_RE = re.compile(r"Icon:\s*(\S+)")
+NAME_LINE_RE = re.compile(r"Name:\s*(.+)")
+
+APP_CSS = """
+.hero-card {
+  padding: 24px 20px;
+  border-radius: 16px;
+}
+.hero-badge {
+  min-width: 56px;
+  min-height: 56px;
+  border-radius: 9999px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
+  color: var(--accent-color);
+}
+.hero-badge.ok {
+  background-color: color-mix(in srgb, var(--success-bg-color) 16%, transparent);
+  color: var(--success-color);
+}
+.hero-badge.warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 18%, transparent);
+  color: var(--warning-color);
+}
+.hero-badge.err {
+  background-color: color-mix(in srgb, var(--error-bg-color) 16%, transparent);
+  color: var(--error-color);
+}
+.status-pill {
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.status-pill.ok {
+  background-color: color-mix(in srgb, var(--success-bg-color) 16%, transparent);
+  color: var(--success-color);
+}
+.status-pill.warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 18%, transparent);
+  color: var(--warning-color);
+}
+.status-pill.new {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
+  color: var(--accent-color);
+}
+.status-pill.muted {
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+  color: color-mix(in srgb, currentColor 70%, transparent);
+}
+.cta-btn {
+  min-height: 44px;
+  padding: 0 20px;
+}
+"""
+
+SKIP_REASONS_VI = {
+    "non-audio": "Không phải loa hoặc tai nghe (bỏ qua theo chế độ hiện tại)",
+    "excluded": "Nằm trong danh sách bỏ qua (EXCLUDE)",
+    "not-in-allowlist": "Không nằm trong danh sách MAC cho phép (DEVICES)",
+}
+
+
+def parse_bluetoothctl_devices(output: str) -> list[tuple[str, str]]:
+    devices: list[tuple[str, str]] = []
+    for raw in output.splitlines():
+        match = DEVICE_LINE_RE.match(raw.strip())
+        if match:
+            mac = match.group(1).upper()
+            name = match.group(2).strip() or mac
+            devices.append((mac, name))
+    return devices
+
+
+def parse_bluetoothctl_info(output: str) -> dict[str, object]:
+    cod: int | None = None
+    icon = ""
+    name = ""
+    low = output.lower()
+    has_audio_uuid = any(prefix in low for prefix in AUDIO_UUID_PREFIXES)
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not name:
+            m = NAME_LINE_RE.match(line)
+            if m:
+                name = m.group(1).strip()
+        if cod is None:
+            m = CLASS_LINE_RE.match(line)
+            if m:
+                cod = int(m.group(1), 16)
+        if not icon:
+            m = ICON_LINE_RE.match(line)
+            if m:
+                icon = m.group(1).strip().lower()
+    audio = (cod is not None and ((cod >> 8) & 0x1F) == 0x04) or has_audio_uuid
+    return {"name": name, "cod": cod, "icon": icon, "audio": audio}
+
+
+def discover_local_devices() -> list[dict[str, object]]:
+    try:
+        res = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+
+    items: list[dict[str, object]] = []
+    for mac, fallback_name in parse_bluetoothctl_devices(res.stdout):
+        meta: dict[str, object] = {"name": fallback_name, "cod": None, "icon": "", "audio": False}
+        try:
+            info_res = subprocess.run(["bluetoothctl", "info", mac], capture_output=True, text=True, timeout=3)
+            if info_res.returncode == 0:
+                meta = parse_bluetoothctl_info(info_res.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        items.append(
+            {
+                "mac": mac,
+                "name": str(meta.get("name") or fallback_name),
+                "cod": meta.get("cod"),
+                "icon": str(meta.get("icon") or ""),
+                "audio": bool(meta.get("audio")),
+                "sync": bool(meta.get("audio")),
+                "reason": "local",
+                "status": "local",
+            }
+        )
+    return items
+
+
+def read_local_config(path: str | Path = DEFAULT_CONFIG) -> dict[str, object]:
+    cfg: dict[str, object] = {
+        "mode": "audio",
+        "create_missing": True,
+        "devices": "",
+        "windows_uuid": "",
+    }
+    p = Path(path)
+    if not p.exists():
+        return cfg
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return cfg
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().upper()
+        val = v.strip().strip('"').strip("'")
+        if key == "MODE" and val.lower() in {"audio", "classic"}:
+            cfg["mode"] = val.lower()
+        elif key == "CREATE_MISSING":
+            cfg["create_missing"] = val.lower() in {"1", "true", "yes", "on"}
+        elif key == "DEVICES":
+            cfg["devices"] = val
+        elif key == "WINDOWS_UUID":
+            cfg["windows_uuid"] = val
+    return cfg
+
+
+def is_autostart_enabled() -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-enabled", "bt-sync.service"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
+
+
+def resolve_bt_sync_bin() -> str:
+    installed = Path("/usr/bin/bt-sync")
+    if installed.is_file() and os.access(installed, os.X_OK):
+        return str(installed)
+    return str(Path(__file__).resolve().parent / "bt-sync")
+
+
+def status_badge_spec(status: str, reason: str = "") -> tuple[str, str, str, str]:
+    if status == "synced":
+        return ("emblem-ok-symbolic", "Đã khớp", "ok", "Khóa giống Windows, loa sẽ tự kết nối trên cả 2 hệ điều hành")
+    if status == "out-of-sync":
+        return ("emblem-synchronizing-symbolic", "Cần đồng bộ", "warn", "Khóa trên Ubuntu khác Windows, bấm Đồng bộ ngay")
+    if status == "new":
+        return ("list-add-symbolic", "Mới từ Windows", "new", "Đã pair trên Windows, sẽ tự thêm vào Ubuntu khi đồng bộ")
+    if status == "local":
+        return (
+            "bluetooth-symbolic",
+            "Trên Ubuntu",
+            "muted",
+            "Đã có trên Ubuntu — bấm Kiểm tra trước hoặc Đồng bộ ngay để đối chiếu Windows",
+        )
+    if status == "skipped-missing":
+        return (
+            "dialog-warning-symbolic",
+            "Chưa pair Ubuntu",
+            "muted",
+            "Bật 'Tự thêm loa chỉ mới pair ở Windows' trong Tùy chọn nâng cao để đồng bộ",
+        )
+    skip_key = status.split(":", 1)[1] if status.startswith("skip:") else reason
+    tip = SKIP_REASONS_VI.get(skip_key, "Thiết bị được bỏ qua theo cấu hình hiện tại")
+    return ("bluetooth-symbolic", "Bỏ qua", "muted", tip)
+
+
+def device_icon_name(cod: int | None, audio: bool, icon_hint: str = "") -> str:
+    hint = icon_hint.lower()
+    if audio or (cod is not None and ((cod >> 8) & 0x1F) == 0x04):
+        if "speaker" in hint:
+            return "audio-speakers-symbolic"
+        if cod is not None:
+            minor = (cod >> 2) & 0x3F
+            if minor in {0x05, 0x06, 0x0A, 0x0D}:
+                return "audio-speakers-symbolic"
+        return "audio-headset-symbolic"
+    if "phone" in hint or (cod is not None and ((cod >> 8) & 0x1F) == 0x02):
+        return "phone-symbolic"
+    return "bluetooth-symbolic"
+
+
+def _device_sort_key(dev: dict[str, object]) -> tuple[int, int, str]:
+    status = str(dev.get("status") or "")
+    if status in {"out-of-sync", "new"}:
+        rank = 0
+    elif status == "synced":
+        rank = 1
+    elif status in {"local", "skipped-missing"}:
+        rank = 2 if dev.get("audio") else 3
+    else:
+        rank = 4
+    return (rank, 0 if dev.get("audio") else 1, str(dev.get("name") or dev.get("mac") or "").lower())
+
+
+def load_app_css() -> list[str]:
+    provider = Gtk.CssProvider()
+    errors: list[str] = []
+    provider.connect("parsing-error", lambda _p, _s, err: errors.append(str(err)))
+    provider.load_from_string(APP_CSS)
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+    return errors
+
+
+class BtSyncWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, load_initial: bool = True) -> None:
+        super().__init__(application=app, title="BT Sync")
+        self.set_default_size(520, 640)
+        self.set_size_request(380, 480)
+
+        self._busy = False
+        self._updating_controls = False
+        self._device_rows: list[Gtk.Widget] = []
+
+        self.toast_overlay = Adw.ToastOverlay()
+        toolbar = Adw.ToolbarView()
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(title="BT Sync", subtitle="Windows → Ubuntu"))
+        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+        self.refresh_btn.set_tooltip_text("Kiểm tra lại từ Windows (Ctrl+R)")
+        self.refresh_btn.update_property([Gtk.AccessibleProperty.LABEL], ["Kiểm tra lại từ Windows"])
+        self.refresh_btn.connect("clicked", lambda _b: self.trigger_check())
+        header.pack_end(self.refresh_btn)
+        toolbar.add_top_bar(header)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        clamp = Adw.Clamp(maximum_size=560)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        content.set_margin_top(20)
+        content.set_margin_bottom(24)
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+
+        content.append(self._build_hero_card())
+
+        self.devices_group = Adw.PreferencesGroup(title="Thiết bị Bluetooth")
+        content.append(self.devices_group)
+
+        content.append(self._build_settings_group())
+
+        clamp.set_child(content)
+        scrolled.set_child(clamp)
+        toolbar.set_content(scrolled)
+        self.toast_overlay.set_child(toolbar)
+        self.set_content(self.toast_overlay)
+
+        self.set_hero_state(
+            "idle",
+            "Sẵn sàng đồng bộ",
+            "Bấm Đồng bộ ngay để loa tự kết nối trên cả Windows và Ubuntu.",
+        )
+
+        if load_initial:
+            self._load_initial_state()
+
+    def _build_hero_card(self) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class("card")
+        card.add_css_class("hero-card")
+
+        self.hero_badge = Gtk.Box()
+        self.hero_badge.add_css_class("hero-badge")
+        self.hero_badge.set_halign(Gtk.Align.CENTER)
+        self.hero_badge.set_valign(Gtk.Align.CENTER)
+        self.hero_icon = Gtk.Image(icon_name="bluetooth-active-symbolic", pixel_size=26)
+        self.hero_icon.set_halign(Gtk.Align.CENTER)
+        self.hero_icon.set_valign(Gtk.Align.CENTER)
+        self.hero_icon.set_hexpand(True)
+        self.hero_icon.set_vexpand(True)
+        self.hero_badge.append(self.hero_icon)
+        card.append(self.hero_badge)
+
+        self.hero_title = Gtk.Label()
+        self.hero_title.add_css_class("title-2")
+        self.hero_title.set_wrap(True)
+        self.hero_title.set_justify(Gtk.Justification.CENTER)
+        card.append(self.hero_title)
+
+        self.hero_subtitle = Gtk.Label()
+        self.hero_subtitle.add_css_class("dimmed")
+        self.hero_subtitle.set_wrap(True)
+        self.hero_subtitle.set_max_width_chars(44)
+        self.hero_subtitle.set_justify(Gtk.Justification.CENTER)
+        card.append(self.hero_subtitle)
+
+        self.busy_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.busy_box.set_halign(Gtk.Align.CENTER)
+        self.busy_box.set_visible(False)
+        self.busy_box.append(Adw.Spinner())
+        self.busy_label = Gtk.Label(label="Đang xử lý...")
+        self.busy_label.add_css_class("dimmed")
+        self.busy_box.append(self.busy_label)
+        card.append(self.busy_box)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_row.set_halign(Gtk.Align.CENTER)
+        btn_row.set_margin_top(4)
+
+        self.sync_btn = Gtk.Button(label="Đồng bộ ngay")
+        self.sync_btn.add_css_class("suggested-action")
+        self.sync_btn.add_css_class("pill")
+        self.sync_btn.add_css_class("cta-btn")
+        self.sync_btn.connect("clicked", lambda _b: self.trigger_sync())
+        btn_row.append(self.sync_btn)
+
+        self.check_btn = Gtk.Button(label="Kiểm tra trước")
+        self.check_btn.add_css_class("pill")
+        self.check_btn.add_css_class("cta-btn")
+        self.check_btn.connect("clicked", lambda _b: self.trigger_check())
+        btn_row.append(self.check_btn)
+
+        card.append(btn_row)
+        return card
+
+    def _build_settings_group(self) -> Adw.PreferencesGroup:
+        group = Adw.PreferencesGroup(title="Tự động &amp; Cài đặt")
+
+        self.autostart_row = Adw.SwitchRow(
+            title="Tự động đồng bộ khi bật máy",
+            subtitle="Chạy nền trước khi Bluetooth khởi động",
+        )
+        self.autostart_row.connect("notify::active", self._on_autostart_toggled)
+        group.add(self.autostart_row)
+
+        self.mode_row = Adw.ComboRow(title="Thiết bị cần đồng bộ")
+        self.mode_row.set_model(
+            Gtk.StringList.new(["Chỉ loa & tai nghe (Khuyên dùng)", "Tất cả Bluetooth Classic"])
+        )
+        self.mode_row.connect("notify::selected", self._on_mode_changed)
+        group.add(self.mode_row)
+
+        advanced = Adw.ExpanderRow(
+            title="Tùy chọn nâng cao",
+            subtitle="Thêm thiết bị mới và lưu ý sử dụng",
+        )
+        self.create_missing_row = Adw.SwitchRow(
+            title="Tự thêm loa chỉ mới pair ở Windows",
+            subtitle="Tạo sẵn thông tin thiết bị trên Ubuntu khi đồng bộ",
+        )
+        self.create_missing_row.connect("notify::active", self._on_create_missing_toggled)
+        advanced.add_row(self.create_missing_row)
+
+        tip_row = Adw.ActionRow()
+        tip_row.set_use_markup(False)
+        tip_row.set_title("Mẹo dùng dual-boot")
+        tip_row.set_subtitle("Khi thêm loa mới, hãy pair trên Windows sau cùng. Nếu Windows bật Fast Startup, chọn Restart sang Ubuntu 1 lần.")
+        tip_row.add_prefix(Gtk.Image(icon_name="help-about-symbolic"))
+        advanced.add_row(tip_row)
+
+        group.add(advanced)
+        return group
+
+    def _load_initial_state(self) -> None:
+        cfg = read_local_config()
+        autostart = is_autostart_enabled()
+        self._updating_controls = True
+        try:
+            self.autostart_row.set_active(autostart)
+            self.mode_row.set_selected(1 if cfg["mode"] == "classic" else 0)
+            self.create_missing_row.set_active(bool(cfg["create_missing"]))
+        finally:
+            self._updating_controls = False
+
+        local = discover_local_devices()
+        self.render_devices(local)
+
+    def set_hero_state(self, state: str, title: str | None = None, subtitle: str | None = None) -> None:
+        for cls in ("ok", "warn", "err"):
+            self.hero_badge.remove_css_class(cls)
+
+        icon_map = {
+            "idle": "bluetooth-active-symbolic",
+            "synced": "emblem-ok-symbolic",
+            "needs_sync": "emblem-synchronizing-symbolic",
+            "error": "dialog-error-symbolic",
+        }
+        class_map = {
+            "synced": "ok",
+            "needs_sync": "warn",
+            "error": "err",
+        }
+        self.hero_icon.set_from_icon_name(icon_map.get(state, "bluetooth-active-symbolic"))
+        if state in class_map:
+            self.hero_badge.add_css_class(class_map[state])
+        if title is not None:
+            self.hero_title.set_text(title)
+        if subtitle is not None:
+            self.hero_subtitle.set_text(subtitle)
+
+    def update_hero_from_devices(self, devices: list[dict[str, object]]) -> None:
+        pending = sum(1 for d in devices if d.get("status") in {"out-of-sync", "new"})
+        synced = sum(1 for d in devices if d.get("status") == "synced")
+        if pending > 0:
+            self.set_hero_state(
+                "needs_sync",
+                f"Có {pending} thiết bị cần đồng bộ",
+                "Bấm Đồng bộ ngay để loa tự kết nối trên cả 2 hệ điều hành.",
+            )
+        elif synced > 0:
+            self.set_hero_state(
+                "synced",
+                "Mọi loa đã sẵn sàng",
+                f"{synced} thiết bị đã khớp khóa giữa Windows và Ubuntu.",
+            )
+        else:
+            self.set_hero_state(
+                "idle",
+                "Chưa có loa cần đồng bộ",
+                "Hãy pair loa trên Windows trước rồi bấm Kiểm tra trước.",
+            )
+
+    def render_devices(self, devices: list[dict[str, object]]) -> None:
+        for row in self._device_rows:
+            self.devices_group.remove(row)
+        self._device_rows.clear()
+
+        if not devices:
+            empty = Adw.ActionRow()
+            empty.set_use_markup(False)
+            empty.set_title("Chưa tìm thấy thiết bị nào")
+            empty.set_subtitle("Hãy pair loa trên Windows trước rồi bấm Kiểm tra trước.")
+            empty.add_prefix(Gtk.Image(icon_name="bluetooth-symbolic"))
+            self.devices_group.add(empty)
+            self._device_rows.append(empty)
+            return
+
+        for dev in sorted(devices, key=_device_sort_key):
+            name = str(dev.get("name") or dev.get("mac") or "Unknown")
+            mac = str(dev.get("mac") or "")
+            status = str(dev.get("status") or "local")
+            reason = str(dev.get("reason") or "")
+            cod_raw = dev.get("cod")
+            cod = cod_raw if isinstance(cod_raw, int) else None
+
+            row = Adw.ActionRow()
+            row.set_use_markup(False)
+            row.set_title(name)
+            row.set_subtitle(mac)
+            if status.startswith("skip:"):
+                row.add_css_class("dim-label")
+
+            icon_name = device_icon_name(cod, bool(dev.get("audio")), str(dev.get("icon") or ""))
+            row.add_prefix(Gtk.Image(icon_name=icon_name))
+
+            badge_icon, badge_label, badge_cls, badge_tip = status_badge_spec(status, reason)
+            pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            pill.set_valign(Gtk.Align.CENTER)
+            pill.add_css_class("status-pill")
+            pill.add_css_class(badge_cls)
+            pill.set_tooltip_text(badge_tip)
+            pill.append(Gtk.Image(icon_name=badge_icon, pixel_size=14))
+            pill.append(Gtk.Label(label=badge_label))
+            row.add_suffix(pill)
+
+            self.devices_group.add(row)
+            self._device_rows.append(row)
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self._busy = busy
+        for widget in (
+            self.sync_btn,
+            self.check_btn,
+            self.refresh_btn,
+            self.autostart_row,
+            self.mode_row,
+            self.create_missing_row,
+        ):
+            widget.set_sensitive(not busy)
+        self.busy_box.set_visible(busy)
+        if message:
+            self.busy_label.set_text(message)
+
+    def _show_toast(self, message: str) -> None:
+        self.toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _run_privileged(self, args: list[str], busy_msg: str, on_done) -> None:
+        if self._busy:
+            return
+        self._set_busy(True, busy_msg)
+        cmd = [resolve_bt_sync_bin(), *args]
+        if os.geteuid() != 0:
+            cmd = ["pkexec", *cmd]
+
+        def worker() -> None:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                GLib.idle_add(self._finish_privileged, proc.returncode, proc.stdout, proc.stderr, on_done)
+            except Exception as exc:
+                GLib.idle_add(self._finish_privileged, 1, "", str(exc), on_done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_privileged(self, returncode: int, stdout: str, stderr: str, on_done) -> bool:
+        self._set_busy(False)
+        on_done(returncode, stdout, stderr)
+        return False
+
+    def trigger_check(self) -> None:
+        def done(rc: int, out: str, err: str) -> None:
+            if rc in (126, 127):
+                self._show_toast("Đã hủy xác thực")
+                return
+            if rc != 0:
+                msg = (err.strip() or out.strip() or "Không thể đọc phân vùng Windows.").splitlines()[-1]
+                self.set_hero_state("error", "Không kiểm tra được", msg)
+                self._show_toast("Kiểm tra thất bại")
+                return
+            try:
+                data = json.loads(out)
+            except json.JSONDecodeError:
+                self.set_hero_state("error", "Phản hồi không hợp lệ", "Không đọc được dữ liệu từ bt-sync.")
+                return
+            devices = data.get("devices") or []
+            self.render_devices(devices)
+            self.update_hero_from_devices(devices)
+            self._show_toast("Đã cập nhật danh sách từ Windows")
+
+        self._run_privileged(["--list", "--json"], "Đang kiểm tra khóa trên Windows...", done)
+
+    def trigger_sync(self) -> None:
+        def done(rc: int, out: str, err: str) -> None:
+            if rc in (126, 127):
+                self._show_toast("Đã hủy xác thực")
+                return
+            if rc != 0:
+                msg = (err.strip() or out.strip() or "Không thể đồng bộ từ Windows.").splitlines()[-1]
+                self.set_hero_state("error", "Đồng bộ chưa thành công", msg)
+                self._show_toast("Đồng bộ thất bại")
+                return
+            try:
+                data = json.loads(out)
+            except json.JSONDecodeError:
+                self.set_hero_state("error", "Phản hồi không hợp lệ", "Không đọc được dữ liệu từ bt-sync.")
+                return
+            devices = data.get("devices") or []
+            changed = int(data.get("changed") or 0)
+            self.render_devices(devices)
+            self.update_hero_from_devices(devices)
+            if changed > 0:
+                suffix = " và tải lại Bluetooth" if data.get("restarted") else ""
+                self._show_toast(f"Đã đồng bộ {changed} thiết bị{suffix}")
+            else:
+                self._show_toast("Tất cả thiết bị đã khớp sẵn")
+
+        self._run_privileged(["--json"], "Đang đồng bộ khóa từ Windows...", done)
+
+    def _revert_control(self, setter, value) -> None:
+        self._updating_controls = True
+        try:
+            setter(value)
+        finally:
+            self._updating_controls = False
+
+    def _on_autostart_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
+        if self._updating_controls:
+            return
+        want = row.get_active()
+
+        def done(rc: int, _out: str, err: str) -> None:
+            if rc in (126, 127):
+                self._revert_control(row.set_active, not want)
+                self._show_toast("Đã hủy xác thực")
+                return
+            if rc != 0:
+                self._revert_control(row.set_active, not want)
+                self._show_toast(err.strip().splitlines()[-1] if err.strip() else "Không lưu được cài đặt")
+                return
+            self._show_toast("Đã bật tự động khi khởi động" if want else "Đã tắt tự động khi khởi động")
+
+        self._run_privileged(["--autostart", "on" if want else "off", "--json"], "Đang lưu cài đặt...", done)
+
+    def _on_mode_changed(self, row: Adw.ComboRow, _pspec) -> None:
+        if self._updating_controls:
+            return
+        idx = row.get_selected()
+        mode = "classic" if idx == 1 else "audio"
+
+        def done(rc: int, _out: str, err: str) -> None:
+            if rc in (126, 127):
+                self._revert_control(row.set_selected, 0 if idx == 1 else 1)
+                self._show_toast("Đã hủy xác thực")
+                return
+            if rc != 0:
+                self._revert_control(row.set_selected, 0 if idx == 1 else 1)
+                self._show_toast(err.strip().splitlines()[-1] if err.strip() else "Không lưu được cài đặt")
+                return
+            self._show_toast("Đã lưu chế độ đồng bộ")
+
+        self._run_privileged(["--set-config", f"MODE={mode}", "--json"], "Đang lưu cài đặt...", done)
+
+    def _on_create_missing_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
+        if self._updating_controls:
+            return
+        want = row.get_active()
+
+        def done(rc: int, _out: str, err: str) -> None:
+            if rc in (126, 127):
+                self._revert_control(row.set_active, not want)
+                self._show_toast("Đã hủy xác thực")
+                return
+            if rc != 0:
+                self._revert_control(row.set_active, not want)
+                self._show_toast(err.strip().splitlines()[-1] if err.strip() else "Không lưu được cài đặt")
+                return
+            self._show_toast("Đã lưu tùy chọn thêm thiết bị mới")
+
+        self._run_privileged(
+            ["--set-config", f"CREATE_MISSING={'true' if want else 'false'}", "--json"],
+            "Đang lưu cài đặt...",
+            done,
+        )
+
+
+class BtSyncApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.win: BtSyncWindow | None = None
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        load_app_css()
+        self._add_action("check", lambda: self.win.trigger_check() if self.win else None, ["<Ctrl>r", "F5"])
+        self._add_action("sync", lambda: self.win.trigger_sync() if self.win else None, ["<Ctrl>s"])
+        self._add_action("quit", self.quit, ["<Ctrl>q"])
+
+    def _add_action(self, name: str, callback, accels: list[str]) -> None:
+        action = Gio.SimpleAction.new(name, None)
+        action.connect("activate", lambda _a, _p: callback())
+        self.add_action(action)
+        self.set_accels_for_action(f"app.{name}", accels)
+
+    def do_activate(self) -> None:
+        if self.win is None:
+            self.win = BtSyncWindow(self)
+        self.win.present()
+
+
+def main() -> int:
+    return BtSyncApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

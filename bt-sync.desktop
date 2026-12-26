@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BT Sync
+GenericName=Bluetooth Dual-Boot Sync
+Comment=Đồng bộ khóa Bluetooth loa giữa Windows và Ubuntu
+Exec=/usr/bin/bt-sync-gui
+Icon=io.github.hdung274520.BtSync
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=bluetooth;windows;dualboot;speaker;loa;sync;
+StartupWMClass=io.github.hdung274520.BtSync

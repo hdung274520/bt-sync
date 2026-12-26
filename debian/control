@@ -1,10 +1,11 @@
 Package: bt-sync
-Version: 1.0.0
+Version: 1.1.0
 Section: admin
 Priority: optional
 Architecture: all
 Maintainer: Local Admin <root@localhost>
-Depends: python3 (>= 3.10), chntpw, ntfs-3g, util-linux, systemd
+Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, pkexec, chntpw, ntfs-3g, util-linux, systemd
 Description: Auto-sync Bluetooth audio pairing keys from Windows dual-boot
  Mounts the Windows NTFS partition read-only on boot and copies Classic
  Bluetooth LinkKey entries into BlueZ before bluetooth.service starts.
+ Includes a native GTK 4 / Libadwaita desktop app (bt-sync-gui).

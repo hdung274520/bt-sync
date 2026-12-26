@@ -8,12 +8,24 @@ Tự động sync khóa pairing Bluetooth Classic (loa/tai nghe) một chiều t
 ./build-deb.sh
 ```
 
-File đầu ra: `dist/bt-sync_1.0.0_all.deb`.
+File đầu ra: `dist/bt-sync_1.1.0_all.deb`.
 
-## Cài đặt & kiểm tra lần đầu
+## Cài đặt & sử dụng
 
 ```bash
-sudo apt install ./dist/bt-sync_1.0.0_all.deb
+sudo apt install ./dist/bt-sync_1.1.0_all.deb
+```
+
+### Giao diện đồ họa (khuyên dùng)
+
+Mở **BT Sync** từ menu ứng dụng Ubuntu hoặc chạy `bt-sync-gui`. Giao diện GTK 4 / Libadwaita tự thích ứng Light/Dark, cho phép:
+- **Kiểm tra trước** (`Ctrl+R` / `F5`) để xem trạng thái từng loa từ Windows.
+- **Đồng bộ ngay** (`Ctrl+S`) chỉ với 1 nút bấm (hỏi mật khẩu qua Polkit).
+- Bật/tắt tự chạy khi boot, đổi chế độ lọc thiết bị, và bật tự thêm loa mới từ Windows.
+
+### Dòng lệnh (CLI)
+
+```bash
 sudo bt-sync --list
 sudo bt-sync --dry-run
 sudo bt-sync

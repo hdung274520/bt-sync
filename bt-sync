@@ -512,11 +512,89 @@ def _discover_local_adapters(bluez_dir: Path) -> dict[str, Path]:
     }
 
 
-def _restart_bluetooth_if_active() -> None:
+ALLOWED_CONFIG_KEYS = {"WINDOWS_UUID", "MODE", "DEVICES", "EXCLUDE", "CREATE_MISSING"}
+UUID_RE = re.compile(r"^[0-9A-Za-z-]*$")
+
+
+def _normalize_config_update(key: str, val: str) -> str:
+    if key == "MODE":
+        mode = val.strip().lower()
+        if mode not in {"audio", "classic"}:
+            raise ValueError("MODE must be 'audio' or 'classic'")
+        return mode
+    if key == "CREATE_MISSING":
+        return "true" if parse_bool(val) else "false"
+    if key in {"DEVICES", "EXCLUDE"}:
+        macs = [norm_mac(item) for item in val.split(",") if item.strip()]
+        return ",".join(macs)
+    if key == "WINDOWS_UUID":
+        cleaned = val.strip()
+        if not UUID_RE.match(cleaned):
+            raise ValueError(f"Invalid WINDOWS_UUID: {val!r}")
+        return cleaned
+    raise ValueError(f"Unsupported config key: {key!r}")
+
+
+def update_config_file(path: str | Path, updates: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in updates:
+        if "=" not in item:
+            raise ValueError(f"Expected KEY=VALUE, got {item!r}")
+        raw_key, raw_val = item.split("=", 1)
+        key = raw_key.strip().upper()
+        if key not in ALLOWED_CONFIG_KEYS:
+            raise ValueError(f"Unsupported config key: {key!r}")
+        parsed[key] = _normalize_config_update(key, raw_val)
+
+    p = Path(path)
+    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+    seen: set[str] = set()
+    out_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            existing_key = stripped.split("=", 1)[0].strip().upper()
+            if existing_key in parsed:
+                out_lines.append(f"{existing_key}={parsed[existing_key]}")
+                seen.add(existing_key)
+                continue
+        out_lines.append(line)
+
+    for key, val in parsed.items():
+        if key not in seen:
+            out_lines.append(f"{key}={val}")
+
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".bt-sync.conf.", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out_lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return parsed
+
+
+def set_autostart(enabled: bool) -> None:
+    subprocess.run(["systemctl", "enable" if enabled else "disable", "bt-sync.service"], check=True)
+
+
+def _restart_bluetooth_if_active(quiet: bool = False) -> bool:
     active = subprocess.run(["systemctl", "is-active", "--quiet", "bluetooth.service"])
     if active.returncode == 0:
         subprocess.run(["systemctl", "restart", "bluetooth.service"], check=True)
-        print("Restarted bluetooth.service")
+        if not quiet:
+            print("Restarted bluetooth.service")
+        return True
+    return False
 
 
 def sync_all(
@@ -525,26 +603,41 @@ def sync_all(
     dry_run: bool = False,
     list_only: bool = False,
     no_restart: bool = False,
-) -> int:
+    emit_json: bool = False,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "adapters": [],
+        "devices": [],
+        "changed": 0,
+        "restarted": False,
+    }
     local_adapters = _discover_local_adapters(bluez_dir)
     if not local_adapters:
-        print(f"No BlueZ adapters found under {bluez_dir}")
-        return 0
+        if emit_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"No BlueZ adapters found under {bluez_dir}")
+        return payload
 
     with open_windows_hive(str(config.get("windows_uuid") or "")) as hive:
         win_adapters, win_devices = read_windows_bt_data(hive)
 
     matched = sorted(set(local_adapters) & set(win_adapters))
+    payload["adapters"] = matched
     if not matched:
-        print(
-            "No matching Bluetooth adapter between Ubuntu "
-            f"({sorted(local_adapters)}) and Windows ({sorted(win_adapters)})."
-        )
-        return 0
+        if emit_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(
+                "No matching Bluetooth adapter between Ubuntu "
+                f"({sorted(local_adapters)}) and Windows ({sorted(win_adapters)})."
+            )
+        return payload
 
-    if list_only:
+    if list_only and not emit_json:
         print(f"{'MAC':<18} {'NAME':<24} {'CLASS':<10} {'SYNC?':<6} {'STATUS'}")
 
+    devices_out: list[dict[str, object]] = []
     changed = 0
     for adapter_mac in matched:
         adapter_dir = local_adapters[adapter_mac]
@@ -553,34 +646,65 @@ def sync_all(
             info_path = adapter_dir / mac / "info"
             bluez_meta = extract_bluez_meta(read_bluez_info(info_path)) if info_path.exists() else {}
             name = str(bluez_meta.get("name") or win_meta.get("name") or mac)
-            cod = bluez_meta.get("cod") if bluez_meta.get("cod") is not None else win_meta.get("cod")
-            cod_str = f"0x{cod:06x}" if isinstance(cod, int) else "-"
+            cod_raw = bluez_meta.get("cod") if bluez_meta.get("cod") is not None else win_meta.get("cod")
+            cod = cod_raw if isinstance(cod_raw, int) else None
+            cod_str = f"0x{cod:06x}" if cod is not None else "-"
+            services = str(bluez_meta.get("services") or "").lower()
+            is_audio = is_audio_cod(cod) or any(prefix in services for prefix in AUDIO_UUID_PREFIXES)
 
             do_sync, reason = should_sync_device(mac, config, win_meta, bluez_meta)
             if list_only:
                 status = _device_status(adapter_dir, mac, win_key) if do_sync else f"skip:{reason}"
-                print(f"{mac:<18} {name[:24]:<24} {cod_str:<10} {'yes' if do_sync else 'no':<6} {status}")
-                continue
+                action = "list" if do_sync else "skipped"
+                if not emit_json:
+                    print(f"{mac:<18} {name[:24]:<24} {cod_str:<10} {'yes' if do_sync else 'no':<6} {status}")
+            elif not do_sync:
+                status = f"skip:{reason}"
+                action = "skipped"
+            else:
+                result = sync_device(
+                    adapter_dir=adapter_dir,
+                    mac=mac,
+                    win_key=win_key,
+                    win_meta=win_meta,
+                    create_missing=bool(config.get("create_missing", True)),
+                    dry_run=dry_run,
+                )
+                action = result
+                if dry_run:
+                    status = result if result == "skipped-missing" else _device_status(adapter_dir, mac, win_key)
+                else:
+                    status = "synced" if result in {"unchanged", "updated", "created"} else result
+                if not emit_json:
+                    prefix = "[dry-run] " if dry_run and result in {"updated", "created"} else ""
+                    print(f"{prefix}[{result}] {mac} ({name})")
+                if result in {"updated", "created"}:
+                    changed += 1
 
-            if not do_sync:
-                continue
-
-            result = sync_device(
-                adapter_dir=adapter_dir,
-                mac=mac,
-                win_key=win_key,
-                win_meta=win_meta,
-                create_missing=bool(config.get("create_missing", True)),
-                dry_run=dry_run,
+            devices_out.append(
+                {
+                    "adapter": adapter_mac,
+                    "mac": mac,
+                    "name": name,
+                    "cod": cod,
+                    "audio": is_audio,
+                    "sync": do_sync,
+                    "reason": reason,
+                    "status": status,
+                    "action": action,
+                }
             )
-            prefix = "[dry-run] " if dry_run and result in {"updated", "created"} else ""
-            print(f"{prefix}[{result}] {mac} ({name})")
-            if result in {"updated", "created"}:
-                changed += 1
 
+    restarted = False
     if not list_only and changed > 0 and not dry_run and not no_restart:
-        _restart_bluetooth_if_active()
-    return changed
+        restarted = _restart_bluetooth_if_active(quiet=emit_json)
+
+    payload["devices"] = devices_out
+    payload["changed"] = changed
+    payload["restarted"] = restarted
+    if emit_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -593,6 +717,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list", action="store_true", help="List Windows Classic devices and sync status")
     parser.add_argument("--no-restart", action="store_true", help="Do not restart bluetooth.service after syncing")
     parser.add_argument("--all-classic", action="store_true", help="Override MODE=classic for this run")
+    parser.add_argument("--json", action="store_true", dest="emit_json", help="Emit JSON output without pairing keys")
+    parser.add_argument("--set-config", action="append", metavar="KEY=VALUE", help="Update a setting in config file")
+    parser.add_argument("--autostart", choices=["on", "off"], help="Enable or disable bt-sync.service on boot")
     return parser
 
 
@@ -603,10 +730,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
+        if args.set_config or args.autostart:
+            if args.set_config:
+                update_config_file(args.config, args.set_config)
+            if args.autostart:
+                set_autostart(args.autostart == "on")
+            if args.emit_json:
+                print(json.dumps({"ok": True}))
+            else:
+                print("Configuration updated")
+            return 0
+
         config = load_config(args.config)
         if args.all_classic:
             config["mode"] = "classic"
-        sync_all(config, dry_run=args.dry_run, list_only=args.list, no_restart=args.no_restart)
+        sync_all(
+            config,
+            dry_run=args.dry_run,
+            list_only=args.list,
+            no_restart=args.no_restart,
+            emit_json=args.emit_json,
+        )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

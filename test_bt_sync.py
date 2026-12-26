@@ -1,5 +1,7 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 from pathlib import Path
 import stat
@@ -7,12 +9,20 @@ import tempfile
 import unittest
 from unittest import mock
 
-SCRIPT_PATH = Path(__file__).resolve().parent / "bt-sync"
+ROOT_DIR = Path(__file__).resolve().parent
+SCRIPT_PATH = ROOT_DIR / "bt-sync"
 LOADER = importlib.machinery.SourceFileLoader("bt_sync", str(SCRIPT_PATH))
 SPEC = importlib.util.spec_from_loader("bt_sync", LOADER)
 assert SPEC is not None
 bt_sync = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(bt_sync)
+
+GUI_PATH = ROOT_DIR / "bt-sync-gui"
+GUI_LOADER = importlib.machinery.SourceFileLoader("bt_sync_gui", str(GUI_PATH))
+GUI_SPEC = importlib.util.spec_from_loader("bt_sync_gui", GUI_LOADER)
+assert GUI_SPEC is not None
+bt_sync_gui = importlib.util.module_from_spec(GUI_SPEC)
+GUI_LOADER.exec_module(bt_sync_gui)
 
 
 SAMPLE_SELECT = (
@@ -258,6 +268,147 @@ class BtSyncTests(unittest.TestCase):
         with mock.patch.object(bt_sync.subprocess, "run", return_value=cp):
             cands = bt_sync.list_ntfs_candidates()
         self.assertEqual([c["path"] for c in cands], ["/dev/nvme0n1p2", "/dev/nvme0n1p6", "/dev/nvme0n1p5"])
+
+    def test_sync_all_json_omits_link_key_and_reports_post_sync(self) -> None:
+        secret_key = "0102030405060708090A0B0C0D0E0F10"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bluez_dir = Path(tmp_dir)
+            adapter_dir = bluez_dir / "AA:BB:CC:DD:EE:FF"
+            existing_info = adapter_dir / "11:22:33:44:55:66" / "info"
+            existing_info.parent.mkdir(parents=True)
+            existing_info.write_text(
+                "[General]\nName=Speaker A\nClass=0x240404\nTrusted=false\n"
+                "[LinkKey]\nKey=00000000000000000000000000000000\nType=4\nPINLength=0\n",
+                encoding="utf-8",
+            )
+            fake_adapters = {
+                "AA:BB:CC:DD:EE:FF": {
+                    "11:22:33:44:55:66": secret_key,
+                    "33:44:55:66:77:88": "FFEEDDCCBBAA99887766554433221100",
+                }
+            }
+            fake_devices = {
+                "11:22:33:44:55:66": {"name": "Speaker A", "cod": 0x00240404},
+                "33:44:55:66:77:88": {"name": "Phone C", "cod": 0x005A020C},
+            }
+            cfg = {"windows_uuid": "", "mode": "audio", "devices": set(), "exclude": set(), "create_missing": True}
+
+            @contextlib.contextmanager
+            def fake_hive(_uuid: str):
+                yield Path("/fake/SYSTEM")
+
+            buf_list = io.StringIO()
+            with (
+                mock.patch.object(bt_sync, "open_windows_hive", fake_hive),
+                mock.patch.object(bt_sync, "read_windows_bt_data", return_value=(fake_adapters, fake_devices)),
+                contextlib.redirect_stdout(buf_list),
+            ):
+                bt_sync.sync_all(cfg, bluez_dir=bluez_dir, list_only=True, emit_json=True)
+            list_raw = buf_list.getvalue()
+            self.assertNotIn(secret_key, list_raw.upper())
+            list_data = json.loads(list_raw)
+            by_mac = {d["mac"]: d for d in list_data["devices"]}
+            self.assertEqual(by_mac["11:22:33:44:55:66"]["status"], "out-of-sync")
+            self.assertEqual(by_mac["33:44:55:66:77:88"]["status"], "skip:non-audio")
+
+            buf_sync = io.StringIO()
+            with (
+                mock.patch.object(bt_sync, "open_windows_hive", fake_hive),
+                mock.patch.object(bt_sync, "read_windows_bt_data", return_value=(fake_adapters, fake_devices)),
+                mock.patch.object(bt_sync, "_restart_bluetooth_if_active", return_value=True),
+                contextlib.redirect_stdout(buf_sync),
+            ):
+                bt_sync.sync_all(cfg, bluez_dir=bluez_dir, emit_json=True)
+            sync_raw = buf_sync.getvalue()
+            self.assertNotIn(secret_key, sync_raw.upper())
+            self.assertNotIn("FFEEDDCCBBAA99887766554433221100", sync_raw.upper())
+            sync_data = json.loads(sync_raw)
+            self.assertEqual(sync_data["changed"], 1)
+            self.assertTrue(sync_data["restarted"])
+            sync_by_mac = {d["mac"]: d for d in sync_data["devices"]}
+            self.assertEqual(sync_by_mac["11:22:33:44:55:66"]["status"], "synced")
+
+    def test_update_config_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            conf = Path(tmp_dir) / "bt-sync.conf"
+            conf.write_text("# header comment\nMODE=audio\nCREATE_MISSING=true\n", encoding="utf-8")
+            bt_sync.update_config_file(
+                conf,
+                ["MODE=classic", "CREATE_MISSING=false", "DEVICES=11-22-33-44-55-66, 223344556677"],
+            )
+            txt = conf.read_text(encoding="utf-8")
+            self.assertIn("# header comment", txt)
+            self.assertIn("MODE=classic", txt)
+            self.assertIn("CREATE_MISSING=false", txt)
+            self.assertIn("DEVICES=11:22:33:44:55:66,22:33:44:55:66:77", txt)
+            self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o644)
+
+            with self.assertRaises(ValueError):
+                bt_sync.update_config_file(conf, ["BAD_KEY=1"])
+            with self.assertRaises(ValueError):
+                bt_sync.update_config_file(conf, ["DEVICES=not-a-mac"])
+
+    def test_gui_parsers_badges_and_icons(self) -> None:
+        dev_out = "Device 11:22:33:44:55:66 Speaker A\nDevice 33:44:55:66:77:88 Phone C\n"
+        self.assertEqual(
+            bt_sync_gui.parse_bluetoothctl_devices(dev_out),
+            [("11:22:33:44:55:66", "Speaker A"), ("33:44:55:66:77:88", "Phone C")],
+        )
+        speaker_info = (
+            "Device 11:22:33:44:55:66 (public)\n"
+            "\tName: Speaker A\n"
+            "\tClass: 0x00240414 (2360340)\n"
+            "\tIcon: audio-speakers\n"
+            "\tUUID: Audio Sink (0000110b-0000-1000-8000-00805f9b34fb)\n"
+        )
+        phone_info = (
+            "Device 33:44:55:66:77:88 (public)\n"
+            "\tName: Phone C\n"
+            "\tClass: 0x005a020c (5898764)\n"
+            "\tIcon: phone\n"
+        )
+        self.assertTrue(bt_sync_gui.parse_bluetoothctl_info(speaker_info)["audio"])
+        self.assertFalse(bt_sync_gui.parse_bluetoothctl_info(phone_info)["audio"])
+        self.assertEqual(bt_sync_gui.device_icon_name(0x240414, True, "audio-speakers"), "audio-speakers-symbolic")
+        self.assertEqual(bt_sync_gui.device_icon_name(0x5A020C, False, "phone"), "phone-symbolic")
+        self.assertEqual(bt_sync_gui.status_badge_spec("synced")[1], "Đã khớp")
+        self.assertEqual(bt_sync_gui.status_badge_spec("out-of-sync")[1], "Cần đồng bộ")
+        self.assertEqual(bt_sync_gui.status_badge_spec("skip:non-audio")[1], "Bỏ qua")
+
+    def test_gui_css_and_window_render(self) -> None:
+        bt_sync_gui.Adw.init()
+        self.assertEqual(bt_sync_gui.load_app_css(), [])
+
+        app = bt_sync_gui.Adw.Application(application_id="io.github.hdung274520.BtSyncTest")
+        app.register(None)
+        win = bt_sync_gui.BtSyncWindow(app, load_initial=False)
+        try:
+            devices = [
+                {"mac": "11:22:33:44:55:66", "name": "JBL & Co <G2>", "cod": 0x240404, "audio": True, "status": "out-of-sync"},
+                {"mac": "22:33:44:55:66:77", "name": "Headset B", "cod": 0x240404, "audio": True, "status": "synced"},
+                {"mac": "33:44:55:66:77:88", "name": "Phone C", "cod": 0x5A020C, "audio": False, "status": "skip:non-audio", "reason": "non-audio"},
+            ]
+            win.render_devices(devices)
+            self.assertEqual(len(win._device_rows), 3)
+            self.assertEqual(win._device_rows[0].get_title(), "JBL & Co <G2>")
+            self.assertFalse(win._device_rows[0].get_use_markup())
+
+            win.update_hero_from_devices(devices)
+            self.assertIn("1 thiết bị", win.hero_title.get_text())
+            self.assertTrue(win.hero_badge.has_css_class("warn"))
+
+            win.update_hero_from_devices([devices[1]])
+            self.assertTrue(win.hero_badge.has_css_class("ok"))
+
+            win.set_hero_state("error", "Lỗi", "Không tìm thấy phân vùng Windows")
+            self.assertTrue(win.hero_badge.has_css_class("err"))
+
+            win.render_devices([])
+            self.assertEqual(len(win._device_rows), 1)
+            win.update_hero_from_devices([])
+            self.assertIn("Chưa có loa", win.hero_title.get_text())
+        finally:
+            win.destroy()
 
 
 if __name__ == "__main__":
