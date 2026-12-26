@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync Bluetooth Classic pairing keys from Windows dual-boot
+ConditionPathIsDirectory=/sys/class/bluetooth
+After=local-fs.target
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bt-sync --no-restart
+
+[Install]
+WantedBy=bluetooth.target

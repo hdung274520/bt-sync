@@ -1,0 +1,617 @@
+#!/usr/bin/python3
+"""Sync Classic Bluetooth audio pairing keys one-way from Windows to BlueZ."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+DEFAULT_CONFIG = Path("/etc/bt-sync.conf")
+DEFAULT_BLUEZ_DIR = Path("/var/lib/bluetooth")
+HIVE_PARTS = ["Windows", "System32", "config", "SYSTEM"]
+REG_PREFIX = r"HKEY_LOCAL_MACHINE\SYSTEM"
+AUDIO_UUID_PREFIXES = ("0000110b-", "00001108-", "0000111e-", "0000110d-")
+MAC12_RE = re.compile(r"^[0-9a-fA-F]{12}$")
+MAC_DIR_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
+KEYS_SEC_RE = re.compile(r"\\services\\bthport\\parameters\\keys\\([0-9a-f]{12})$")
+DEV_SEC_RE = re.compile(r"\\services\\bthport\\parameters\\devices\\([0-9a-f]{12})$")
+HEX_VALUE_RE = re.compile(r"^hex(?:\([0-9a-fA-F]+\))?:(.*)$", re.IGNORECASE)
+
+
+def norm_mac(raw: str) -> str:
+    cleaned = re.sub(r"[:\-\s]", "", raw).upper()
+    if not MAC12_RE.match(cleaned):
+        raise ValueError(f"Invalid MAC address: {raw!r}")
+    return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
+
+
+def parse_bool(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_mac_set(value: str) -> set[str]:
+    return {norm_mac(item) for item in value.split(",") if item.strip()}
+
+
+def load_config(path: str | Path = DEFAULT_CONFIG) -> dict[str, object]:
+    cfg: dict[str, object] = {
+        "windows_uuid": "",
+        "mode": "audio",
+        "devices": set(),
+        "exclude": set(),
+        "create_missing": True,
+    }
+    p = Path(path)
+    if not p.exists():
+        return cfg
+
+    for line_no, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().upper()
+        val = val.strip().strip('"').strip("'")
+        if key == "WINDOWS_UUID":
+            cfg["windows_uuid"] = val
+        elif key == "MODE":
+            mode = val.lower()
+            if mode not in {"audio", "classic"}:
+                raise ValueError(f"{p}:{line_no}: MODE must be 'audio' or 'classic'")
+            cfg["mode"] = mode
+        elif key == "DEVICES":
+            cfg["devices"] = parse_mac_set(val)
+        elif key == "EXCLUDE":
+            cfg["exclude"] = parse_mac_set(val)
+        elif key == "CREATE_MISSING":
+            cfg["create_missing"] = parse_bool(val)
+    return cfg
+
+
+def find_ci_path(base: Path, parts: list[str]) -> Path | None:
+    cur = base
+    for part in parts:
+        if not cur.is_dir():
+            return None
+        target = part.lower()
+        match = next((entry for entry in cur.iterdir() if entry.name.lower() == target), None)
+        if match is None:
+            return None
+        cur = match
+    return cur if cur.is_file() else None
+
+
+def _flatten_lsblk(nodes: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for node in nodes:
+        out.append(node)
+        children = node.get("children")
+        if isinstance(children, list):
+            out.extend(_flatten_lsblk(children))
+    return out
+
+
+def list_ntfs_candidates(windows_uuid: str = "") -> list[dict]:
+    res = subprocess.run(
+        ["lsblk", "-J", "-b", "-o", "PATH,FSTYPE,UUID,LABEL,SIZE,MOUNTPOINT"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    devices = _flatten_lsblk(json.loads(res.stdout).get("blockdevices", []))
+
+    if windows_uuid:
+        want = windows_uuid.strip().lower()
+        matched = [d for d in devices if (d.get("uuid") or "").lower() == want]
+        if matched:
+            return matched
+        by_uuid = Path("/dev/disk/by-uuid") / windows_uuid.strip()
+        if by_uuid.exists():
+            return [{"path": str(by_uuid), "fstype": "ntfs", "uuid": windows_uuid, "label": "", "size": 0, "mountpoint": None}]
+        return []
+
+    ntfs = [d for d in devices if (d.get("fstype") or "").lower() in {"ntfs", "ntfs3", "ntfs-3g"}]
+    ntfs.sort(key=lambda d: ((d.get("label") or "").lower() != "windows", -(int(d.get("size") or 0))))
+    return ntfs
+
+
+def _mount_ro(dev: str, mount_dir: str) -> bool:
+    for cmd in (
+        ["ntfs-3g", "-o", "ro,noatime", dev, mount_dir],
+        ["mount", "-t", "ntfs3", "-o", "ro,noatime", dev, mount_dir],
+    ):
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            return True
+    return False
+
+
+def _unmount_and_clean(mount_dir: str) -> None:
+    subprocess.run(["umount", mount_dir], capture_output=True, text=True)
+    try:
+        os.rmdir(mount_dir)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def open_windows_hive(windows_uuid: str = ""):
+    candidates = list_ntfs_candidates(windows_uuid)
+    if not candidates:
+        raise RuntimeError(f"No matching Windows NTFS partition found (WINDOWS_UUID={windows_uuid!r}).")
+
+    for cand in candidates:
+        dev = cand.get("path")
+        mp = cand.get("mountpoint")
+        if mp:
+            hive = find_ci_path(Path(mp), HIVE_PARTS)
+            if hive:
+                yield hive
+                return
+            continue
+        if not dev:
+            continue
+
+        tmp_mnt = tempfile.mkdtemp(prefix="bt-sync-win-")
+        if not _mount_ro(dev, tmp_mnt):
+            try:
+                os.rmdir(tmp_mnt)
+            except OSError:
+                pass
+            continue
+
+        hive = find_ci_path(Path(tmp_mnt), HIVE_PARTS)
+        if hive:
+            try:
+                yield hive
+                return
+            finally:
+                _unmount_and_clean(tmp_mnt)
+        _unmount_and_clean(tmp_mnt)
+
+    raise RuntimeError("Could not locate Windows/System32/config/SYSTEM on any NTFS partition.")
+
+
+def _decode_reg_bytes(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def export_reg_key(hive_path: Path, key_path: str, out_file: Path) -> str:
+    res = subprocess.run(
+        ["reged", "-x", str(hive_path), REG_PREFIX, key_path, str(out_file)],
+        capture_output=True,
+        text=True,
+    )
+    output = (res.stdout or "") + "\n" + (res.stderr or "")
+    if "Unable to open/read hive" in output:
+        raise RuntimeError(f"reged failed to open hive {hive_path}: {output.strip()}")
+
+    if not out_file.exists() or out_file.stat().st_size == 0:
+        if "export_subkey: Key" in output:
+            return ""
+        raise RuntimeError(f"reged produced no output for {key_path}: {output.strip()}")
+
+    text = _decode_reg_bytes(out_file.read_bytes())
+    if not text.lstrip().startswith("Windows Registry Editor"):
+        if "export_subkey: Key" in output:
+            return ""
+        raise RuntimeError(f"Unexpected reged output for {key_path}: {output.strip()}")
+    return text
+
+
+def _unescape_reg_str(s: str) -> str:
+    return re.sub(r'\\(["\\])', r"\1", s)
+
+
+def _split_reg_assignment(line: str) -> tuple[str, str] | None:
+    if line.startswith("@="):
+        return "@", line[2:].strip()
+    if not line.startswith('"'):
+        return None
+    escaped = False
+    for idx in range(1, len(line)):
+        ch = line[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            if idx + 1 < len(line) and line[idx + 1] == "=":
+                return _unescape_reg_str(line[1:idx]), line[idx + 2 :].strip()
+            return None
+    return None
+
+
+def _parse_reg_value(raw: str) -> object:
+    low = raw.lower()
+    if low.startswith("dword:"):
+        return int(raw[6:].strip(), 16)
+    hex_match = HEX_VALUE_RE.match(raw)
+    if hex_match:
+        tokens = [tok.strip() for tok in hex_match.group(1).split(",") if tok.strip()]
+        return bytes(int(tok, 16) for tok in tokens)
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        return _unescape_reg_str(raw[1:-1])
+    return raw
+
+
+def parse_reg_text(text: str) -> dict[str, dict[str, object]]:
+    # Merge Windows .reg backslash line continuations before parsing.
+    logical_lines: list[str] = []
+    buf = ""
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        part = raw_line.lstrip() if buf else raw_line
+        if part.rstrip().endswith("\\"):
+            buf += part.rstrip()[:-1]
+            continue
+        logical_lines.append(buf + part)
+        buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    sections: dict[str, dict[str, object]] = {}
+    current: dict[str, object] | None = None
+    for raw_line in logical_lines:
+        line = raw_line.strip()
+        if not line or line.startswith(";") or line.startswith("Windows Registry Editor"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec_name = line[1:-1].strip().lower()
+            current = sections.setdefault(sec_name, {})
+            continue
+        if current is None:
+            continue
+        pair = _split_reg_assignment(line)
+        if pair is not None:
+            name, raw_val = pair
+            current[name] = _parse_reg_value(raw_val)
+    return sections
+
+
+def _get_ci(mapping: dict[str, object], key: str) -> object:
+    target = key.lower()
+    for k, v in mapping.items():
+        if k.lower() == target:
+            return v
+    return None
+
+
+def _decode_device_name(raw: object) -> str:
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, bytes):
+        return raw.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+    return ""
+
+
+def _decode_cod(raw: object) -> int | None:
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, bytes) and len(raw) >= 4:
+        return int.from_bytes(raw[:4], "little")
+    return None
+
+
+def read_windows_bt_data(hive_path: Path) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, object]]]:
+    # shortcut: uses a private temp dir because reged writes .reg files to disk.
+    with tempfile.TemporaryDirectory(prefix="bt-sync-reg-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        tmp = Path(tmp_dir)
+
+        select_text = export_reg_key(hive_path, r"\Select", tmp / "select.reg")
+        select_secs = parse_reg_text(select_text) if select_text else {}
+        current_set = 1
+        for sec_vals in select_secs.values():
+            cur_val = _get_ci(sec_vals, "Current")
+            if isinstance(cur_val, int):
+                current_set = cur_val
+                break
+
+        control_set = f"ControlSet{current_set:03d}"
+        params_text = ""
+        for candidate_key in (
+            rf"\{control_set}\Services\BTHPORT\Parameters",
+            rf"\{control_set}\services\bthport\parameters",
+            rf"\{control_set}\Services\bthport\Parameters",
+        ):
+            params_text = export_reg_key(hive_path, candidate_key, tmp / "bthport.reg")
+            if params_text:
+                break
+
+        sections = parse_reg_text(params_text) if params_text else {}
+        adapters: dict[str, dict[str, str]] = {}
+        win_devices: dict[str, dict[str, object]] = {}
+
+        for sec_name, values in sections.items():
+            key_match = KEYS_SEC_RE.search(sec_name)
+            if key_match:
+                adapter_mac = norm_mac(key_match.group(1))
+                bucket = adapters.setdefault(adapter_mac, {})
+                for val_name, val in values.items():
+                    if MAC12_RE.match(val_name) and isinstance(val, bytes) and len(val) == 16:
+                        # Classic BR/EDR LinkKey is stored in straight byte order (no reversal).
+                        bucket[norm_mac(val_name)] = val.hex().upper()
+                continue
+
+            dev_match = DEV_SEC_RE.search(sec_name)
+            if dev_match:
+                dev_mac = norm_mac(dev_match.group(1))
+                win_devices[dev_mac] = {
+                    "name": _decode_device_name(_get_ci(values, "Name")),
+                    "cod": _decode_cod(_get_ci(values, "COD")),
+                }
+
+        return adapters, win_devices
+
+
+def is_audio_cod(cod: int | None) -> bool:
+    return cod is not None and ((cod >> 8) & 0x1F) == 0x04
+
+
+def should_sync_device(
+    mac: str,
+    config: dict[str, object],
+    win_meta: dict[str, object],
+    bluez_meta: dict[str, object],
+) -> tuple[bool, str]:
+    exclude = config.get("exclude") or set()
+    if mac in exclude:
+        return False, "excluded"
+
+    allowlist = config.get("devices") or set()
+    if allowlist:
+        return (mac in allowlist, "allowlist" if mac in allowlist else "not-in-allowlist")
+
+    if config.get("mode") == "classic":
+        return True, "classic"
+
+    cod = bluez_meta.get("cod")
+    if cod is None:
+        cod = win_meta.get("cod")
+    if is_audio_cod(cod if isinstance(cod, int) else None):
+        return True, "audio-cod"
+
+    services = str(bluez_meta.get("services") or "").lower()
+    if any(prefix in services for prefix in AUDIO_UUID_PREFIXES):
+        return True, "audio-uuid"
+
+    return False, "non-audio"
+
+
+def read_bluez_info(info_path: Path) -> configparser.RawConfigParser:
+    cp = configparser.RawConfigParser(comment_prefixes=("#",), strict=False)
+    cp.optionxform = str  # BlueZ keys are case-sensitive.
+    if info_path.exists():
+        cp.read(info_path, encoding="utf-8")
+    return cp
+
+
+def extract_bluez_meta(cp: configparser.RawConfigParser) -> dict[str, object]:
+    cod: int | None = None
+    raw_class = cp.get("General", "Class", fallback="").strip()
+    if raw_class:
+        try:
+            cod = int(raw_class, 16)
+        except ValueError:
+            cod = None
+    return {
+        "name": cp.get("General", "Name", fallback="").strip(),
+        "cod": cod,
+        "services": cp.get("General", "Services", fallback="").strip(),
+        "link_key": cp.get("LinkKey", "Key", fallback="").strip().upper(),
+        "trusted": cp.get("General", "Trusted", fallback="").strip().lower(),
+    }
+
+
+def write_bluez_info_atomic(info_path: Path, cp: configparser.RawConfigParser) -> None:
+    os.makedirs(info_path.parent, mode=0o700, exist_ok=True)
+    os.chmod(info_path.parent, 0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".info.tmp.", dir=info_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            cp.write(fh, space_around_delimiters=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, info_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def sync_device(
+    adapter_dir: Path,
+    mac: str,
+    win_key: str,
+    win_meta: dict[str, object],
+    create_missing: bool,
+    dry_run: bool,
+) -> str:
+    info_path = adapter_dir / mac / "info"
+    if info_path.exists():
+        cp = read_bluez_info(info_path)
+        meta = extract_bluez_meta(cp)
+        if meta["link_key"] == win_key and meta["trusted"] == "true":
+            return "unchanged"
+
+        if not cp.has_section("General"):
+            cp.add_section("General")
+        cp.set("General", "Trusted", "true")
+
+        if not cp.has_section("LinkKey"):
+            cp.add_section("LinkKey")
+        cp.set("LinkKey", "Key", win_key)
+        if not cp.has_option("LinkKey", "Type"):
+            cp.set("LinkKey", "Type", "4")
+        if not cp.has_option("LinkKey", "PINLength"):
+            cp.set("LinkKey", "PINLength", "0")
+
+        if not dry_run:
+            write_bluez_info_atomic(info_path, cp)
+        return "updated"
+
+    if not create_missing:
+        return "skipped-missing"
+
+    cp = configparser.RawConfigParser(comment_prefixes=("#",), strict=False)
+    cp.optionxform = str
+    cp.add_section("General")
+    cp.set("General", "Name", str(win_meta.get("name") or mac))
+    cod = win_meta.get("cod")
+    if isinstance(cod, int):
+        cp.set("General", "Class", f"0x{cod:06x}")
+    cp.set("General", "SupportedTechnologies", "BR/EDR;")
+    cp.set("General", "Trusted", "true")
+    cp.set("General", "Blocked", "false")
+
+    cp.add_section("LinkKey")
+    cp.set("LinkKey", "Key", win_key)
+    cp.set("LinkKey", "Type", "4")
+    cp.set("LinkKey", "PINLength", "0")
+
+    if not dry_run:
+        write_bluez_info_atomic(info_path, cp)
+    return "created"
+
+
+def _device_status(adapter_dir: Path, mac: str, win_key: str) -> str:
+    info_path = adapter_dir / mac / "info"
+    if not info_path.exists():
+        return "new"
+    meta = extract_bluez_meta(read_bluez_info(info_path))
+    if meta["link_key"] == win_key and meta["trusted"] == "true":
+        return "synced"
+    return "out-of-sync"
+
+
+def _discover_local_adapters(bluez_dir: Path) -> dict[str, Path]:
+    if not bluez_dir.is_dir():
+        return {}
+    return {
+        norm_mac(entry.name): entry
+        for entry in bluez_dir.iterdir()
+        if entry.is_dir() and MAC_DIR_RE.match(entry.name)
+    }
+
+
+def _restart_bluetooth_if_active() -> None:
+    active = subprocess.run(["systemctl", "is-active", "--quiet", "bluetooth.service"])
+    if active.returncode == 0:
+        subprocess.run(["systemctl", "restart", "bluetooth.service"], check=True)
+        print("Restarted bluetooth.service")
+
+
+def sync_all(
+    config: dict[str, object],
+    bluez_dir: Path = DEFAULT_BLUEZ_DIR,
+    dry_run: bool = False,
+    list_only: bool = False,
+    no_restart: bool = False,
+) -> int:
+    local_adapters = _discover_local_adapters(bluez_dir)
+    if not local_adapters:
+        print(f"No BlueZ adapters found under {bluez_dir}")
+        return 0
+
+    with open_windows_hive(str(config.get("windows_uuid") or "")) as hive:
+        win_adapters, win_devices = read_windows_bt_data(hive)
+
+    matched = sorted(set(local_adapters) & set(win_adapters))
+    if not matched:
+        print(
+            "No matching Bluetooth adapter between Ubuntu "
+            f"({sorted(local_adapters)}) and Windows ({sorted(win_adapters)})."
+        )
+        return 0
+
+    if list_only:
+        print(f"{'MAC':<18} {'NAME':<24} {'CLASS':<10} {'SYNC?':<6} {'STATUS'}")
+
+    changed = 0
+    for adapter_mac in matched:
+        adapter_dir = local_adapters[adapter_mac]
+        for mac, win_key in sorted(win_adapters[adapter_mac].items()):
+            win_meta = win_devices.get(mac, {})
+            info_path = adapter_dir / mac / "info"
+            bluez_meta = extract_bluez_meta(read_bluez_info(info_path)) if info_path.exists() else {}
+            name = str(bluez_meta.get("name") or win_meta.get("name") or mac)
+            cod = bluez_meta.get("cod") if bluez_meta.get("cod") is not None else win_meta.get("cod")
+            cod_str = f"0x{cod:06x}" if isinstance(cod, int) else "-"
+
+            do_sync, reason = should_sync_device(mac, config, win_meta, bluez_meta)
+            if list_only:
+                status = _device_status(adapter_dir, mac, win_key) if do_sync else f"skip:{reason}"
+                print(f"{mac:<18} {name[:24]:<24} {cod_str:<10} {'yes' if do_sync else 'no':<6} {status}")
+                continue
+
+            if not do_sync:
+                continue
+
+            result = sync_device(
+                adapter_dir=adapter_dir,
+                mac=mac,
+                win_key=win_key,
+                win_meta=win_meta,
+                create_missing=bool(config.get("create_missing", True)),
+                dry_run=dry_run,
+            )
+            prefix = "[dry-run] " if dry_run and result in {"updated", "created"} else ""
+            print(f"{prefix}[{result}] {mac} ({name})")
+            if result in {"updated", "created"}:
+                changed += 1
+
+    if not list_only and changed > 0 and not dry_run and not no_restart:
+        _restart_bluetooth_if_active()
+    return changed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bt-sync",
+        description="Sync Classic Bluetooth pairing keys from Windows dual-boot to Ubuntu BlueZ.",
+    )
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="Path to config file (default: /etc/bt-sync.conf)")
+    parser.add_argument("--dry-run", action="store_true", help="Show planned changes without writing or restarting")
+    parser.add_argument("--list", action="store_true", help="List Windows Classic devices and sync status")
+    parser.add_argument("--no-restart", action="store_true", help="Do not restart bluetooth.service after syncing")
+    parser.add_argument("--all-classic", action="store_true", help="Override MODE=classic for this run")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if os.geteuid() != 0:
+        print("Error: bt-sync needs root privileges. Run with: sudo bt-sync", file=sys.stderr)
+        return 1
+
+    try:
+        config = load_config(args.config)
+        if args.all_classic:
+            config["mode"] = "classic"
+        sync_all(config, dry_run=args.dry_run, list_only=args.list, no_restart=args.no_restart)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
